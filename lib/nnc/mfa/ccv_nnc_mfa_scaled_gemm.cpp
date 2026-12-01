@@ -477,3 +477,29 @@ void ccv_nnc_mfa_encode_scaled_gemm(mfa::context* context, ccv_nnc_mfa_scaled_ge
     }
   }
 }
+
+void ccv_nnc_mfa_encode_hadamard_256_rows(mfa::context* context, uint32_t rows, uint32_t row_length, MTL::CommandBatch* command_batch, MTL::Buffer* buffer, size_t offset)
+{
+  CCV_NNC_MFA_PRECONDITION(rows > 0 && row_length > 0 && row_length % 256 == 0);
+  CCV_NNC_MFA_PRECONDITION((uint64_t)rows * row_length <= UINT32_MAX);
+  const Int8MatMulDescriptor descriptor = {
+    .M = rows,
+    .N = 1,
+    .K = row_length,
+    .expertCount = 1,
+    .binCount = 0,
+    .operation = Int8MatMulRotateActivation,
+    .ioPrecision = GEMMOperandPrecision::FP16,
+  };
+  auto pool = NS::AutoreleasePool::alloc()->init();
+  auto pipeline = context->kernel_cache.findKernel<Int8MatMulKernel>(descriptor, Int8MatMulKernelDescriptor(descriptor, context->device_properties), context->device.get());
+  pool->drain();
+  auto encoder = command_batch->startCommand();
+  encoder->setComputePipelineState(pipeline->pipeline.get());
+  encoder->useResource(buffer, MTL::ResourceUsageRead | MTL::ResourceUsageWrite);
+  // Each simdgroup loads a whole 256-value group before writing it back, so in place is safe.
+  encoder->setBuffer(buffer, offset, 0);
+  encoder->setBuffer(buffer, offset, 1);
+  encoder->dispatchThreadgroups(pipeline->kernel->threadgroupsPerGrid(descriptor), pipeline->kernel->threadgroupSize);
+  command_batch->finishCommand(encoder);
+}

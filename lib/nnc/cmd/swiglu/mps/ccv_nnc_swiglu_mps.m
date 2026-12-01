@@ -57,6 +57,11 @@ static int _ccv_nnc_swiglu_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hi
 	const int up_rowwise = up_subtype == CCV_NNC_QX_8I_ROWWISE || up_subtype == CCV_NNC_QX_8I_ROWWISE_X;
 	const uint32_t gate_format = gate_subtype == CCV_NNC_QX_8I_ROWWISE_X ? (uint32_t)gate_w->info.reserved : 0;
 	const uint32_t up_format = up_subtype == CCV_NNC_QX_8I_ROWWISE_X ? (uint32_t)up_w->info.reserved : 0;
+	// Fused SwiGLU reads plain row-wise int8 as W, so W R (CCV_NNC_QX_8I_ROWWISE_HADAMARD_256) is
+	// turned away; models with such weights run their gate and up projections as GEMMs.
+	if ((gate_subtype == CCV_NNC_QX_8I_ROWWISE && (gate_w->info.reserved & CCV_NNC_QX_8I_ROWWISE_HADAMARD_256)) ||
+		(up_subtype == CCV_NNC_QX_8I_ROWWISE && (up_w->info.reserved & CCV_NNC_QX_8I_ROWWISE_HADAMARD_256)))
+		return CCV_NNC_EXEC_INVALID;
 	const uint64_t mtl_datatype = _ccv_nnc_swiglu_mtl_datatype(a->info.datatype);
 	ccv_nnc_mfa_context_t* const context = ccv_nnc_default_mfa_context();
 	const int shape_supported =

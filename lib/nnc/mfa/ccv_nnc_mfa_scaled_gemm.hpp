@@ -27,6 +27,10 @@ extern "C" {
 void ccv_nnc_mfa_prepare_scaled_gemm(ccv_nnc_mfa_context_t* context, ccv_nnc_mfa_scaled_gemm_params_t params);
 size_t ccv_nnc_mfa_scaled_gemm_reserved_scratch_size(ccv_nnc_mfa_context_t* context, ccv_nnc_mfa_scaled_gemm_params_t params);
 void ccv_nnc_mfa_encode_scaled_gemm(ccv_nnc_mfa_context_t* context, ccv_nnc_mfa_scaled_gemm_params_t params, mtl_command_batch_t* command_batch, mtl_buffer_t** tensors, size_t* tensor_offsets);
+// Rotates `rows` FP16 rows of `row_length` (a multiple of 256) by H256 in place, with the kernel
+// that rotates activations for H256 weights. H256 is its own inverse, so this turns dequantized
+// W R (CCV_NNC_QX_8I_ROWWISE with CCV_NNC_QX_8I_ROWWISE_HADAMARD_256) back into W.
+void ccv_nnc_mfa_encode_hadamard_256_rows(ccv_nnc_mfa_context_t* context, uint32_t rows, uint32_t row_length, mtl_command_batch_t* command_batch, mtl_buffer_t* buffer, size_t offset);
 
 #ifdef __cplusplus
 } // extern "C"
