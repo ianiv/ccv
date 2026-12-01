@@ -19,6 +19,10 @@ typedef struct {
 	ccv_nnc_mfa_depalettize_params_t depalettize_params;
 	ccv_nnc_mfa_dequantize_8i_rowwise_params_t dequantize_8i_rowwise_params;
 	ccv_nnc_mfa_dequantize_8i_rowwise_x_fp_params_t dequantize_8i_rowwise_x_fp_params;
+	// Plain row-wise int8 stored as W R (CCV_NNC_QX_8I_ROWWISE_HADAMARD_256 in reserved): the FP16
+	// rows are rotated back after dequantizing. 0 otherwise.
+	uint32_t hadamard_rows;
+	uint32_t hadamard_row_length;
 } ccv_nnc_mfa_qx_decode_params_t;
 
 static size_t _ccv_nnc_qx_fp_data_size(const ccv_nnc_tensor_param_t params)
@@ -56,6 +60,14 @@ static ccv_nnc_mfa_qx_decode_params_t _ccv_nnc_mfa_qx_decode_params(const ccv_nn
 			.row_length = (uint64_t)params.dim[nd - 1],
 			.length = (uint64_t)ccv_nnc_tensor_count(params),
 		};
+		if (params.reserved & CCV_NNC_QX_8I_ROWWISE_HADAMARD_256)
+		{
+			// Only FP16 rows can be rotated back (`ccv_nnc_mfa_encode_hadamard_256_rows`); callers turn
+			// the others away first.
+			assert(mtl_data_type == 16);
+			decode_params.hadamard_row_length = (uint32_t)params.dim[nd - 1];
+			decode_params.hadamard_rows = (uint32_t)(ccv_nnc_tensor_count(params) / params.dim[nd - 1]);
+		}
 	} else if (subtype == CCV_NNC_QX_8I_ROWWISE_X) {
 		const int nd = ccv_nnc_tensor_nd(params.dim);
 		decode_params.dequantize_8i_rowwise_x_fp_params = (ccv_nnc_mfa_dequantize_8i_rowwise_x_fp_params_t){
@@ -96,9 +108,11 @@ static void _ccv_nnc_mfa_encode_qx_decode(ccv_nnc_mfa_context_t* const context, 
 	};
 	if (params.subtype >= 0x400 && params.subtype <= 0x800)
 		ccv_nnc_mfa_encode_depalettize(context, params.depalettize_params, command_batch, tensors, tensor_offsets);
-	else if (params.subtype == CCV_NNC_QX_8I_ROWWISE)
+	else if (params.subtype == CCV_NNC_QX_8I_ROWWISE) {
 		ccv_nnc_mfa_encode_dequantize_8i_rowwise(context, params.dequantize_8i_rowwise_params, command_batch, tensors, tensor_offsets);
-	else if (params.subtype == CCV_NNC_QX_8I_ROWWISE_X)
+		if (params.hadamard_rows)
+			ccv_nnc_mfa_encode_hadamard_256_rows(context, params.hadamard_rows, params.hadamard_row_length, command_batch, destination, destination_offset);
+	} else if (params.subtype == CCV_NNC_QX_8I_ROWWISE_X)
 		ccv_nnc_mfa_encode_dequantize_8i_rowwise_x_fp(context, params.dequantize_8i_rowwise_x_fp_params, command_batch, tensors, tensor_offsets);
 	else {
 		assert(0);
@@ -304,7 +318,10 @@ static int _ccv_nnc_gemm_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint
 		const int w_qx_subtype = CCV_GET_DATA_TYPE(w->info.datatype) == CCV_QX ? (w->info.datatype & 0xf00) : 0;
 		const int w_qx_8i_rowwise = (w_qx_subtype == CCV_NNC_QX_8I_ROWWISE || w_qx_subtype == CCV_NNC_QX_8I_ROWWISE_X);
 		const uint32_t w_8i_rowwise_x_flags = w_qx_subtype == CCV_NNC_QX_8I_ROWWISE_X ? (uint32_t)w->info.reserved : 0;
-		const int activation_hadamard_256 = !!(w_8i_rowwise_x_flags & CCV_NNC_QX_8I_ROWWISE_HADAMARD_256);
+		// Plain row-wise int8 written by ccv_nnc_quantize_8i_rowwise_hadamard_256 (W R) carries the
+		// rotation in reserved; only scaled GEMM, which rotates the activations, runs it (below).
+		const int w_plain_hadamard_256 = w_qx_subtype == CCV_NNC_QX_8I_ROWWISE && (w->info.reserved & CCV_NNC_QX_8I_ROWWISE_HADAMARD_256);
+		const int activation_hadamard_256 = !!(w_8i_rowwise_x_flags & CCV_NNC_QX_8I_ROWWISE_HADAMARD_256) || w_plain_hadamard_256;
 		const uint32_t w_8i_rowwise_x_format = w_8i_rowwise_x_flags & CCV_NNC_QX_8I_ROWWISE_FORMAT_MASK;
 		if (activation_hadamard_256 && (w->info.dim[w_nd - 1] <= 0 || w->info.dim[w_nd - 1] % 256 != 0))
 			return CCV_NNC_EXEC_INVALID;
@@ -412,6 +429,7 @@ static int _ccv_nnc_gemm_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint
 			(is_interleaved_batched_dense_gemv && (w_rows % 4) == 0);
 		const int is_downcast = ((cmd.info.blas.flags & CCV_NNC_GEMM_16F) && (a_datatype == CCV_16F || a_datatype == CCV_16BF));
 		const int use_ane_rowwise_gemm =
+			!w_plain_hadamard_256 &&
 			w_qx_8i_rowwise &&
 			(!activation_hadamard_256 || w_rows <= 65536) &&
 			(a_datatype == CCV_16F || a_datatype == CCV_16BF || a_datatype == CCV_32F) &&
@@ -482,6 +500,9 @@ static int _ccv_nnc_gemm_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint
 			(!bias || bias_batch_size == 1) &&
 			ccv_nnc_mfa_context_supported(context) &&
 			!(ccv_nnc_flags() & CCV_NNC_DISABLE_MFA);
+		// Elsewhere the weight is dequantized and rotated back, which only FP16 rows can be.
+		if (w_plain_hadamard_256 && !use_scaled_gemm && (w_datatype != CCV_16F || mtl_data_type != 16))
+			return CCV_NNC_EXEC_INVALID;
 		// Generic MFA decodes row-wise weights before applying the interleaved strides.
 		const int is_interleaved_batched_mfa_gemm =
 			is_interleaved_batched_dense_gemm ||

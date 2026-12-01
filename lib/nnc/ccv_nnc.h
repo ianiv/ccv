@@ -1210,6 +1210,18 @@ void ccv_nnc_depalettize(const void* input, const int datatype, const int memory
  */
 CCV_WARN_UNUSED(size_t) ccv_nnc_quantize_8i_rowwise(const void* input, const int datatype, const int memory_type, const size_t input_length, const size_t row_length, const float* const imatrix, const size_t imatrix_length, void* output, const size_t output_length);
 /**
+ * As ccv_nnc_quantize_8i_rowwise, but each row is first rotated by the regular normalized H256
+ * (CCV_NNC_QX_8I_ROWWISE_HADAMARD_256), so the output stores W R. A tensor of it is a plain
+ * CCV_NNC_QX_8I_ROWWISE one whose reserved field is CCV_NNC_QX_8I_ROWWISE_HADAMARD_256; GEMM rotates
+ * the activations to match. @p row_length must be a multiple of 256; returns 0 otherwise.
+ */
+CCV_WARN_UNUSED(size_t) ccv_nnc_quantize_8i_rowwise_hadamard_256(const void* input, const int datatype, const int memory_type, const size_t input_length, const size_t row_length, void* output, const size_t output_length);
+/**
+ * Rotates each row of a CPU floating-point region by the regular normalized H256 in place. H256 is
+ * its own inverse, so this also undoes ccv_nnc_quantize_8i_rowwise_hadamard_256 after dequantizing.
+ */
+void ccv_nnc_8i_rowwise_hadamard_256_rows(void* data, const int datatype, const size_t length, const size_t row_length);
+/**
  * Dequantize a memory region from row-wise int8 + scale.
  * The row-wise split is based on the innermost dimension, thus @p row_length is required.
  * @param input The input memory region.

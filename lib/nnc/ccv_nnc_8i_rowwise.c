@@ -2872,6 +2872,107 @@ CCV_WARN_UNUSED(size_t) ccv_nnc_quantize_8i_rowwise(const void* input, const int
 	return scale_offset + scale_size;
 }
 
+void ccv_nnc_8i_rowwise_hadamard_256_rows(void* data, const int datatype, const size_t length, const size_t row_length)
+{
+	assert(datatype == CCV_16F || datatype == CCV_16BF || datatype == CCV_32F || datatype == CCV_64F);
+	assert(row_length > 0 && row_length % 256 == 0 && length % row_length == 0);
+	const size_t row_count = length / row_length;
+	parallel_for(i, (int)row_count) {
+		const size_t row_start = (size_t)i * row_length;
+		double* const row = (double*)ccmalloc(sizeof(double) * row_length);
+		size_t j;
+		for (j = 0; j < row_length; j++)
+		{
+			float v;
+			switch (datatype)
+			{
+				case CCV_16F: ccv_half_precision_to_float((uint16_t*)data + row_start + j, &v, 1); row[j] = v; break;
+				case CCV_16BF: ccv_bfloat_to_float((uint16_t*)data + row_start + j, &v, 1); row[j] = v; break;
+				case CCV_32F: row[j] = ((float*)data)[row_start + j]; break;
+				default: row[j] = ((double*)data)[row_start + j]; break;
+			}
+		}
+		_ccv_nnc_8i_rowwise_hadamard_256(row, row_length);
+		for (j = 0; j < row_length; j++)
+		{
+			const float v = (float)row[j];
+			switch (datatype)
+			{
+				case CCV_16F: ccv_float_to_half_precision(&v, (uint16_t*)data + row_start + j, 1); break;
+				case CCV_16BF: ccv_float_to_bfloat(&v, (uint16_t*)data + row_start + j, 1); break;
+				case CCV_32F: ((float*)data)[row_start + j] = v; break;
+				default: ((double*)data)[row_start + j] = row[j]; break;
+			}
+		}
+		ccfree(row);
+	} parallel_endfor
+}
+
+CCV_WARN_UNUSED(size_t) ccv_nnc_quantize_8i_rowwise_hadamard_256(const void* input, const int datatype, const int memory_type, const size_t input_length, const size_t row_length, void* output, const size_t output_length)
+{
+	assert(datatype == CCV_16F || datatype == CCV_16BF || datatype == CCV_32F || datatype == CCV_64F);
+	assert(memory_type == CCV_TENSOR_CPU_MEMORY);
+	if (row_length == 0 || row_length % 256 != 0 || input_length % row_length != 0)
+		return 0;
+	const size_t row_count = input_length / row_length;
+	const size_t scale_offset = (input_length + 127) & -128;
+	const size_t scale_size = row_count * CCV_GET_DATA_TYPE_SIZE(datatype);
+	assert(output_length >= scale_offset + scale_size);
+	int8_t* const q = (int8_t*)output;
+	uint8_t* const scales = (uint8_t*)output + scale_offset;
+	parallel_for(i, (int)row_count) {
+		const size_t row_start = (size_t)i * row_length;
+		double* const row = (double*)ccmalloc(sizeof(double) * row_length);
+		size_t j;
+		switch (datatype)
+		{
+			case CCV_16F:
+				for (j = 0; j < row_length; j++)
+				{
+					float v;
+					ccv_half_precision_to_float((const uint16_t*)input + row_start + j, &v, 1);
+					row[j] = v;
+				}
+				break;
+			case CCV_16BF:
+				for (j = 0; j < row_length; j++)
+				{
+					float v;
+					ccv_bfloat_to_float((const uint16_t*)input + row_start + j, &v, 1);
+					row[j] = v;
+				}
+				break;
+			case CCV_32F:
+				for (j = 0; j < row_length; j++)
+					row[j] = ((const float*)input)[row_start + j];
+				break;
+			default:
+				memcpy(row, (const double*)input + row_start, sizeof(double) * row_length);
+				break;
+		}
+		_ccv_nnc_8i_rowwise_hadamard_256(row, row_length);
+		const double scale = _ccv_nnc_quantize_8i_rowwise_64f(row, row_length, 0, q + row_start);
+		ccfree(row);
+		const float scale_f = (float)scale;
+		switch (datatype)
+		{
+			case CCV_16F:
+				ccv_float_to_half_precision(&scale_f, (uint16_t*)scales + i, 1);
+				break;
+			case CCV_16BF:
+				ccv_float_to_bfloat(&scale_f, (uint16_t*)scales + i, 1);
+				break;
+			case CCV_32F:
+				((float*)scales)[i] = scale_f;
+				break;
+			default:
+				((double*)scales)[i] = scale;
+				break;
+		}
+	} parallel_endfor
+	return scale_offset + scale_size;
+}
+
 void ccv_nnc_dequantize_8i_rowwise(const void* input, const int datatype, const int memory_type, const size_t input_length, const size_t row_length, void* output, const size_t output_length)
 {
 	assert(datatype == CCV_16F || datatype == CCV_16BF || datatype == CCV_32F || datatype == CCV_64F);
