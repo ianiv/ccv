@@ -66,7 +66,7 @@ static int _ccv_nnc_random_uniform(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t
 			states[3] = stateless_mrand48(&rand48_seed);
 			states[6] = stateless_mrand48(&rand48_seed); // key
 			states[5] = stateless_mrand48(&rand48_seed);
-			NSData* state = [[NSData alloc] initWithBytesNoCopy:states length:7 freeWhenDone:NO];
+			NSData* state = [[NSData alloc] initWithBytesNoCopy:states length:sizeof(states) freeWhenDone:NO];
 			MPSGraphTensorData* data_state = [[MPSGraphTensorData alloc] initWithDevice:ccv_nnc_default_mps_device() data:state shape:@[@7] dataType:MPSDataTypeInt32];
 			ccv_nnc_mps_graph_executable_result(executable, command_buffer, @[data_state], &a, (int*[]){ a->info.dim }, (int*[]){ a->stride }, 1, 0);
 			[shape release];
