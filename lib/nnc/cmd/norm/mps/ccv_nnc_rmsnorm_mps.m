@@ -211,7 +211,7 @@ static int _ccv_nnc_rmsnorm_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t h
 				const double epsilon = cmd.info.rmsnorm.epsilon;
 				MPSGraphTensor* mps_a_f32 = at.info.datatype == CCV_32F ? mps_a : [graph castTensor:mps_a toType:MPSDataTypeFloat32 name:@"mps_a_float"];
 				MPSGraphTensor* mps_square_f32 = [graph squareWithTensor:mps_a_f32 name:nil];
-				MPSGraphTensor* mps_variance_f32 = [graph meanOfTensor:mps_square_f32 axes:axes name:nil];
+				MPSGraphTensor* mps_variance_f32 = ccv_nnc_mps_graph_ordered_mean(graph, mps_square_f32, axes, at.info.dim);
 				[axes release];
 				MPSGraphTensor* mps_epsilon_f32 = [graph constantWithScalar:epsilon dataType:MPSDataTypeFloat32];
 				MPSGraphTensor* mps_inv_std_f32 = [graph reciprocalWithTensor:[graph squareRootWithTensor:[graph additionWithPrimaryTensor:mps_variance_f32 secondaryTensor:mps_epsilon_f32 name:nil] name:nil] name:nil];
