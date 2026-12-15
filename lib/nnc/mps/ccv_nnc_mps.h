@@ -143,6 +143,12 @@ CCV_WARN_UNUSED(MPSGraphTensorData*) ccv_nnc_mps_graph_constant_data(const float
 void ccv_nnc_mps_export_data(MPSGraphTensorData* data, MPSCommandBuffer* command_buffer, ccv_nnc_tensor_view_t* const tensor, const int dim[CCV_NNC_MAX_DIM_ALLOC], const int stride[CCV_NNC_MAX_DIM_ALLOC]);
 void ccv_nnc_mps_graph_result(MPSGraph* graph, MPSCommandBuffer* command_buffer, MPSGraphTensorDataDictionary* feeds, MPSGraphTensor* output, ccv_nnc_tensor_view_t* const data, const int dim[CCV_NNC_MAX_DIM_ALLOC], const int stride[CCV_NNC_MAX_DIM_ALLOC]);
 void ccv_nnc_mps_graph_executable_result(MPSGraphExecutable* executable, MPSCommandBuffer* command_buffer, NSArray<MPSGraphTensorData*>* inputsArray, ccv_nnc_tensor_view_t* const* const data, int* dim[CCV_NNC_MAX_DIM_ALLOC], int* stride[CCV_NNC_MAX_DIM_ALLOC], const int size, const int force_export_data);
+/**
+ * The mean over the given axes (kept, as meanOfTensor keeps them) of a tensor whose shape is dim. Over more than
+ * one axis it sums in Float32 one axis at a time, innermost first, because MPSGraph's multi-axis meanOfTensor
+ * splits a large reduction across threadgroups whose partial sums land in a different order from run to run.
+ */
+CCV_WARN_UNUSED(MPSGraphTensor*) ccv_nnc_mps_graph_ordered_mean(MPSGraph* graph, MPSGraphTensor* input, NSArray<NSNumber*>* axes, const int dim[CCV_NNC_MAX_DIM_ALLOC]);
 
 #endif
 

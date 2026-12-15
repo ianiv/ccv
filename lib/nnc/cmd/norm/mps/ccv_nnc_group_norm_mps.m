@@ -226,14 +226,14 @@ static int _ccv_nnc_group_norm_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_
 			for (i = 0; i < rnd; i++)
 				if (at.info.dim[i] != saved_meant.info.dim[i])
 					[axes addObject:@(i)];
-			MPSGraphTensor* mps_saved_mean = [graph meanOfTensor:mps_a axes:axes name:nil];
+			MPSGraphTensor* mps_saved_mean = ccv_nnc_mps_graph_ordered_mean(graph, mps_a, axes, at.info.dim);
 			MPSGraphTensor* mps_a_subtract_mean = [graph subtractionWithPrimaryTensor:mps_a secondaryTensor:mps_saved_mean name:nil];
 			MPSGraphTensor* mps_saved_inv_std;
 			const double epsilon = cmd.info.gnorm.epsilon;
 			if (at.info.datatype == CCV_32F)
 			{
 				MPSGraphTensor* mps_square = [graph squareWithTensor:mps_a_subtract_mean name:nil];
-				MPSGraphTensor* mps_variance = [graph meanOfTensor:mps_square axes:axes name:nil];
+				MPSGraphTensor* mps_variance = ccv_nnc_mps_graph_ordered_mean(graph, mps_square, axes, at.info.dim);
 				[axes release];
 				MPSGraphTensor* mps_epsilon = [graph constantWithScalar:epsilon dataType:MPSDataTypeFloat32];
 				mps_saved_inv_std = [graph reciprocalWithTensor:[graph squareRootWithTensor:[graph additionWithPrimaryTensor:mps_variance secondaryTensor:mps_epsilon name:nil] name:nil] name:nil];
@@ -241,7 +241,7 @@ static int _ccv_nnc_group_norm_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_
 				// Compute variance at higher resolution.
 				MPSGraphTensor* mps_a_subtract_mean_f32 = [graph castTensor:mps_a_subtract_mean toType:MPSDataTypeFloat32 name:@"float"];
 				MPSGraphTensor* mps_square_f32 = [graph squareWithTensor:mps_a_subtract_mean_f32 name:nil];
-				MPSGraphTensor* mps_variance_f32 = [graph meanOfTensor:mps_square_f32 axes:axes name:nil];
+				MPSGraphTensor* mps_variance_f32 = ccv_nnc_mps_graph_ordered_mean(graph, mps_square_f32, axes, at.info.dim);
 				[axes release];
 				MPSGraphTensor* mps_epsilon_f32 = [graph constantWithScalar:epsilon dataType:MPSDataTypeFloat32];
 				MPSGraphTensor* mps_inv_std_f32 = [graph reciprocalWithTensor:[graph squareRootWithTensor:[graph additionWithPrimaryTensor:mps_variance_f32 secondaryTensor:mps_epsilon_f32 name:nil] name:nil] name:nil];
