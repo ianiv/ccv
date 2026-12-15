@@ -1851,6 +1851,24 @@ void ccv_nnc_mps_export_data(MPSGraphTensorData* data, MPSCommandBuffer* command
 	[ndarray exportDataWithCommandBuffer:command_buffer toBuffer:buffer destinationDataType:ccv_nnc_mps_datatype(tensor->info.datatype) offset:offset rowStrides:rowStrides];
 }
 
+MPSGraphTensor* ccv_nnc_mps_graph_ordered_mean(MPSGraph* graph, MPSGraphTensor* input, NSArray<NSNumber*>* axes, const int dim[CCV_NNC_MAX_DIM_ALLOC])
+{
+	if (axes.count <= 1)
+		return [graph meanOfTensor:input axes:axes name:nil];
+	const MPSDataType data_type = input.dataType;
+	MPSGraphTensor* sum = data_type == MPSDataTypeFloat32 ? input : [graph castTensor:input toType:MPSDataTypeFloat32 name:nil];
+	double count = 1;
+	int i;
+	for (i = (int)axes.count - 1; i >= 0; i--)
+	{
+		const int axis = axes[i].intValue;
+		count *= dim[axis];
+		sum = [graph reductionSumWithTensor:sum axis:axis name:nil];
+	}
+	MPSGraphTensor* mean = [graph multiplicationWithPrimaryTensor:sum secondaryTensor:[graph constantWithScalar:1.0 / count dataType:MPSDataTypeFloat32] name:nil];
+	return data_type == MPSDataTypeFloat32 ? mean : [graph castTensor:mean toType:data_type name:nil];
+}
+
 void ccv_nnc_mps_graph_result(MPSGraph* graph, MPSCommandBuffer* command_buffer, MPSGraphTensorDataDictionary* feeds, MPSGraphTensor* output, ccv_nnc_tensor_view_t* const data, const int dim[CCV_NNC_MAX_DIM_ALLOC], const int stride[CCV_NNC_MAX_DIM_ALLOC])
 {
 	off_t offset = mpgetoffset((ccv_nnc_tensor_t*)data);
