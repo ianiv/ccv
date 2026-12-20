@@ -1062,4 +1062,90 @@ TEST_CASE("reduce mean forward accepts zero-sized tensors without storage")
 		}
 }
 
+TEST_CASE("mps reduce mean over several axes gives the same values every run")
+{
+	GUARD_ELSE_RETURN(ccv_nnc_cmd_ok(CCV_NNC_REDUCE_MEAN_FORWARD, CCV_NNC_BACKEND_MPS));
+	// Spatial means of a feature map, the mean of a whole latent as TeaCache takes it, and group
+	// norm's statistics over the axes either side of the channel groups.
+	const int shapes[3][2][5] = {
+		{{2, 128, 128, 512, 1}, {2, 1, 1, 512, 1}},
+		{{1, 64, 64, 2048, 1}, {1, 1, 1, 1, 1}},
+		{{17, 64, 64, 32, 4}, {17, 1, 1, 32, 1}},
+	};
+	const ccv_nnc_cmd_t cmds[3] = {
+		CMD_REDUCE_MEAN_FORWARD(1, 2),
+		CMD_REDUCE_MEAN_FORWARD(0, 1, 2, 3),
+		CMD_REDUCE_MEAN_FORWARD(1, 2, 4),
+	};
+	const int datatypes[2] = {CCV_32F, CCV_16F};
+	dsfmt_t dsfmt;
+	dsfmt_init_gen_rand(&dsfmt, 1215);
+	int shape, dtype, i, j, run;
+	for (shape = 0; shape < 3; shape++)
+		for (dtype = 0; dtype < 2; dtype++)
+		{
+			const int* const in = shapes[shape][0];
+			const int* const out = shapes[shape][1];
+			const int count = in[0] * in[1] * in[2] * in[3] * in[4];
+			const int out_count = out[0] * out[1] * out[2] * out[3] * out[4];
+			ccv_nnc_tensor_param_t a_params = CPU_TENSOR_NHWC(32F, in[0], in[1], in[2], in[3], in[4]);
+			ccv_nnc_tensor_param_t b_params = CPU_TENSOR_NHWC(32F, out[0], out[1], out[2], out[3], out[4]);
+			ccv_nnc_tensor_t* const ha = ccv_nnc_tensor_new(0, a_params, 0);
+			for (i = 0; i < count; i++)
+				ha->data.f32[i] = dsfmt_genrand_open_close(&dsfmt) * 2 - 0.5;
+			a_params.type = CCV_TENSOR_GPU_MEMORY;
+			b_params.type = CCV_TENSOR_GPU_MEMORY;
+			ccv_nnc_tensor_t* const ga32 = ccv_nnc_tensor_new(0, a_params, 0);
+			ccv_nnc_tensor_t* const gb32 = ccv_nnc_tensor_new(0, b_params, 0);
+			a_params.datatype = datatypes[dtype];
+			b_params.datatype = datatypes[dtype];
+			ccv_nnc_tensor_t* const a = ccv_nnc_tensor_new(0, a_params, 0);
+			ccv_nnc_tensor_t* const b = ccv_nnc_tensor_new(0, b_params, 0);
+			ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(ha), TENSOR_LIST(ga32), 0);
+			ccv_nnc_cmd_exec(CMD_DATATYPE_CONVERSION_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(ga32), TENSOR_LIST(a), 0);
+			// The reference is the mean of the values the GPU sees, in double.
+			ccv_nnc_cmd_exec(CMD_DATATYPE_CONVERSION_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(a), TENSOR_LIST(ga32), 0);
+			ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(ga32), TENSOR_LIST(ha), 0);
+			double* const sums = (double*)cccalloc(out_count, sizeof(double));
+			for (i = 0; i < count; i++)
+			{
+				int rest = i, o = 0, stride = 1;
+				for (j = 4; j >= 0; j--)
+				{
+					const int coordinate = rest % in[j];
+					rest /= in[j];
+					if (out[j] > 1)
+						o += coordinate * stride;
+					stride *= out[j];
+				}
+				sums[o] += ha->data.f32[i];
+			}
+			ccv_nnc_tensor_t* const expected = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32F, out_count), 0);
+			for (i = 0; i < out_count; i++)
+				expected->data.f32[i] = (float)(sums[i] * out_count / count);
+			ccfree(sums);
+			ccv_nnc_tensor_t* const first = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32F, out[0], out[1], out[2], out[3], out[4]), 0);
+			ccv_nnc_tensor_t* const bt = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32F, out[0], out[1], out[2], out[3], out[4]), 0);
+			ccv_nnc_cmd_t cmd = cmds[shape];
+			cmd.backend = CCV_NNC_BACKEND_MPS;
+			for (run = 0; run < 8; run++)
+			{
+				ccv_nnc_cmd_exec(cmd, ccv_nnc_no_hint, 0, TENSOR_LIST(a), TENSOR_LIST(b), 0);
+				ccv_nnc_cmd_exec(CMD_DATATYPE_CONVERSION_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(b), TENSOR_LIST(gb32), 0);
+				ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(gb32), TENSOR_LIST(run == 0 ? first : bt), 0);
+				if (run > 0)
+					REQUIRE(memcmp(first->data.f32, bt->data.f32, sizeof(float) * out_count) == 0, "run %d of shape %d, datatype %d should give the first run's values", run, shape, dtype);
+			}
+			REQUIRE_ARRAY_EQ_WITH_TOLERANCE(float, first->data.f32, expected->data.f32, out_count, dtype == 0 ? 1e-5 : 1e-3, "mps reduce mean of shape %d, datatype %d should match the double reference", shape, dtype);
+			ccv_nnc_tensor_free(ha);
+			ccv_nnc_tensor_free(ga32);
+			ccv_nnc_tensor_free(gb32);
+			ccv_nnc_tensor_free(a);
+			ccv_nnc_tensor_free(b);
+			ccv_nnc_tensor_free(expected);
+			ccv_nnc_tensor_free(first);
+			ccv_nnc_tensor_free(bt);
+		}
+}
+
 #include "case_main.h"

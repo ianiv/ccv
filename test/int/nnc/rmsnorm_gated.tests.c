@@ -392,4 +392,64 @@ TEST_CASE("cuda rmsnorm preserves output scaling used by Qwen query and key norm
 		}
 }
 
+TEST_CASE("mps rmsnorm gated over several axes gives the same values every run")
+{
+	GUARD_ELSE_RETURN(ccv_nnc_cmd_ok(CCV_NNC_RMSNORM_GATED_FORWARD, CCV_NNC_BACKEND_MPS));
+	const int batch = 2, height = 128, width = 128, channels = 256;
+	const int count = batch * height * width * channels;
+	ccv_nnc_tensor_t* const ha = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32F, batch, height, width, channels), 0);
+	ccv_nnc_tensor_t* const hgate = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32F, batch, height, width, channels), 0);
+	dsfmt_t dsfmt;
+	dsfmt_init_gen_rand(&dsfmt, 1215);
+	int i, j, k, run;
+	for (i = 0; i < count; i++)
+	{
+		ha->data.f32[i] = (dsfmt_genrand_open_close(&dsfmt) - 0.5) * 4;
+		hgate->data.f32[i] = (dsfmt_genrand_open_close(&dsfmt) - 0.5) * 8;
+	}
+	ccv_nnc_tensor_t* const expected = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32F, batch, height, width, channels), 0);
+	double* const sums = (double*)cccalloc(batch * channels, sizeof(double));
+	for (i = 0; i < batch; i++)
+		for (j = 0; j < height * width; j++)
+			for (k = 0; k < channels; k++)
+			{
+				const double v = ha->data.f32[(i * height * width + j) * channels + k];
+				sums[i * channels + k] += v * v;
+			}
+	for (i = 0; i < batch; i++)
+		for (j = 0; j < height * width; j++)
+			for (k = 0; k < channels; k++)
+			{
+				const int offset = (i * height * width + j) * channels + k;
+				const double inv_std = 1 / sqrt(sums[i * channels + k] / (height * width) + 1e-6);
+				const double z = hgate->data.f32[offset];
+				expected->data.f32[offset] = (float)(ha->data.f32[offset] * inv_std * z / (1 + exp(-z)));
+			}
+	ccfree(sums);
+	ccv_nnc_tensor_t* const a = ccv_nnc_tensor_new(0, GPU_TENSOR_NHWC(000, 32F, batch, height, width, channels), 0);
+	ccv_nnc_tensor_t* const gate = ccv_nnc_tensor_new(0, GPU_TENSOR_NHWC(000, 32F, batch, height, width, channels), 0);
+	ccv_nnc_tensor_t* const b = ccv_nnc_tensor_new(0, GPU_TENSOR_NHWC(000, 32F, batch, height, width, channels), 0);
+	ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(ha, hgate), TENSOR_LIST(a, gate), 0);
+	ccv_nnc_tensor_t* const first = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32F, batch, height, width, channels), 0);
+	ccv_nnc_tensor_t* const bt = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32F, batch, height, width, channels), 0);
+	ccv_nnc_cmd_t cmd = CMD_RMSNORM_GATED_FORWARD(1e-6, 0, 1, 2);
+	cmd.backend = CCV_NNC_BACKEND_MPS;
+	for (run = 0; run < 8; run++)
+	{
+		REQUIRE_EQ(CCV_NNC_EXEC_SUCCESS, ccv_nnc_cmd_exec(cmd, ccv_nnc_no_hint, 0, TENSOR_LIST(a, gate), TENSOR_LIST(b), 0), "rmsnorm gated over two axes should run");
+		ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(b), TENSOR_LIST(run == 0 ? first : bt), 0);
+		if (run > 0)
+			REQUIRE(memcmp(first->data.f32, bt->data.f32, sizeof(float) * count) == 0, "run %d should give the first run's values", run);
+	}
+	REQUIRE_ARRAY_EQ_WITH_TOLERANCE(float, first->data.f32, expected->data.f32, count, 1e-4, "rmsnorm gated over two axes should match the double reference");
+	ccv_nnc_tensor_free(ha);
+	ccv_nnc_tensor_free(hgate);
+	ccv_nnc_tensor_free(expected);
+	ccv_nnc_tensor_free(a);
+	ccv_nnc_tensor_free(gate);
+	ccv_nnc_tensor_free(b);
+	ccv_nnc_tensor_free(first);
+	ccv_nnc_tensor_free(bt);
+}
+
 #include "case_main.h"

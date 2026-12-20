@@ -60,7 +60,7 @@ static int _ccv_nnc_rmsnorm_cmul_fallback(const ccv_nnc_cmd_t cmd, const ccv_nnc
 		for (i = 0; i < cmd.info.rmsnorm_cmul.count; i++)
 			[axes addObject:@(cmd.info.rmsnorm_cmul.axis[i])];
 		MPSGraphTensor* mps_square = [graph squareWithTensor:mps_a name:nil];
-		MPSGraphTensor* mps_mean = [graph meanOfTensor:mps_square axes:axes name:nil];
+		MPSGraphTensor* mps_mean = ccv_nnc_mps_graph_ordered_mean(graph, mps_square, axes, a->info.dim);
 		[axes release];
 		MPSGraphTensor* mps_epsilon = [graph constantWithScalar:cmd.info.rmsnorm_cmul.epsilon dataType:MPSDataTypeFloat32];
 		MPSGraphTensor* mps_inv_rms = [graph reciprocalWithTensor:[graph squareRootWithTensor:[graph additionWithPrimaryTensor:mps_mean secondaryTensor:mps_epsilon name:nil] name:nil] name:nil];

@@ -46,7 +46,7 @@ static int _ccv_nnc_mse_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint,
 			}
 			MPSGraphTensor* mps_c;
 			if (cmd.info.mse.reduce_op == CCV_NNC_MSE_REDUCE_MEAN) {
-				mps_c = [graph meanOfTensor:diff_square_tensor axes:axes name:nil];
+				mps_c = ccv_nnc_mps_graph_ordered_mean(graph, diff_square_tensor, axes, a->info.dim);
 			} else {
 				assert(cmd.info.mse.reduce_op == CCV_NNC_MSE_REDUCE_SUM);
 				mps_c = [graph reductionSumWithTensor:diff_square_tensor axes:axes name:nil];

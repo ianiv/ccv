@@ -158,7 +158,7 @@ static int _ccv_nnc_rmsnorm_gated_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hi
 				int i;
 				for (i = 0; i < cmd.info.rmsnorm_gated.count; i++)
 					[axes addObject:@(cmd.info.rmsnorm_gated.axis[i])];
-				MPSGraphTensor* mps_variance = [graph meanOfTensor:mps_square axes:axes name:nil];
+				MPSGraphTensor* mps_variance = ccv_nnc_mps_graph_ordered_mean(graph, mps_square, axes, a->info.dim);
 				[axes release];
 				MPSGraphTensor* mps_epsilon = [graph constantWithScalar:epsilon dataType:MPSDataTypeFloat32];
 				MPSGraphTensor* mps_inv_std = [graph reciprocalWithTensor:[graph squareRootWithTensor:[graph additionWithPrimaryTensor:mps_variance secondaryTensor:mps_epsilon name:nil] name:nil] name:nil];

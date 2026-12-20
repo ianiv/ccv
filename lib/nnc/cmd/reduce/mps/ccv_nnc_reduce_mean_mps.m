@@ -50,7 +50,7 @@ static int _ccv_nnc_reduce_mean_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint
 				for (i = 0; i < a_nd; i++)
 					if (btv.info.dim[i] != atv.info.dim[i])
 						[axes addObject:@(i)];
-				MPSGraphTensor* mps_b = [graph meanOfTensor:mps_a axes:axes name:nil];
+				MPSGraphTensor* mps_b = ccv_nnc_mps_graph_ordered_mean(graph, mps_a, axes, atv.info.dim);
 				[axes release];
 				[resultTensors addObject:mps_b];
 			});
