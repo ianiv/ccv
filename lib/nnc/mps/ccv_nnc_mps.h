@@ -54,6 +54,10 @@ CCV_WARN_UNUSED(int) ccv_nnc_mps_queue_watermark(void);
 void ccv_nnc_mps_set_weights_streaming_watermark_bytes(size_t bytes);
 CCV_WARN_UNUSED(size_t) ccv_nnc_mps_weights_streaming_watermark_bytes(void);
 void ccv_nnc_mps_set_whole_file_mapping_size_limit(size_t size_limit);
+// Weights mapped on demand that were read into reused memory instead of mapped, counting every
+// buffer handed out, and the memory kept for them now.
+CCV_WARN_UNUSED(uint64_t) ccv_nnc_mps_read_pool_buffer_count(void);
+CCV_WARN_UNUSED(size_t) ccv_nnc_mps_read_pool_memory_size(void);
 void ccv_nnc_mps_clear_graph_executable_cache(void);
 void ccv_nnc_mps_abort(void);
 void ccv_nnc_mps_depalettize(const void* input, const int datatype, const size_t input_length, const int qbits, const int number_in_blocks, void* output, const size_t output_length, void* const command_buffer);
