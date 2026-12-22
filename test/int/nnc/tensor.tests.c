@@ -89,6 +89,85 @@ TEST_CASE("tensor mapped from file")
 	ccv_nnc_tensor_free(bt);
 }
 
+#ifdef HAVE_MPS
+TEST_CASE("Metal tensors read from a file for each use keep their values until the GPU used them")
+{
+	GUARD_ELSE_RETURN(ccv_nnc_cmd_ok(CCV_NNC_ADD_FORWARD, CCV_NNC_BACKEND_MPS));
+	// More weights than are kept in memory at once, each large enough not to be mapped, except the
+	// first, and the last one ends with the file, short of a page.
+	enum { COUNT = 24, ROWS = 4096, COLUMNS = 256, ROUNDS = 6 };
+	const size_t size = sizeof(float) * ROWS * COLUMNS;
+	float* const values = (float*)ccmalloc(size);
+	const int watermark = ccv_nnc_mps_queue_watermark();
+	int i, j, k;
+	FILE* file = fopen("tensor-on-demand.bin", "w+");
+	for (i = 0; i < COUNT; i++)
+	{
+		for (j = 0; j < ROWS * COLUMNS; j++)
+			values[j] = (float)((i * 131 + j * 7) % 8191);
+		fwrite(values, 1, i == COUNT - 1 ? size - 4096 : size, file);
+	}
+	fclose(file);
+	ccv_nnc_tensor_t* weights[COUNT];
+	ccv_nnc_tensor_t* results[COUNT];
+	for (i = 0; i < COUNT; i++)
+	{
+		weights[i] = ccv_nnc_tensor_new_from_file(GPU_TENSOR_NHWC(000, 32F, i == 0 ? 16 : ROWS, COLUMNS), "tensor-on-demand.bin", size * i, CCV_NNC_TENSOR_MEMORY_MAP_ON_DEMAND);
+		results[i] = ccv_nnc_tensor_new(0, GPU_TENSOR_NHWC(000, 32F, i == 0 ? 16 : ROWS, COLUMNS), 0);
+	}
+	ccv_nnc_stream_context_t* const stream = ccv_nnc_stream_context_new(CCV_STREAM_CONTEXT_GPU);
+	ccv_nnc_tensor_t* const cpu = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32F, ROWS, COLUMNS), 0);
+	ccv_nnc_tensor_t* const cpu0 = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32F, 16, COLUMNS), 0);
+	const int watermarks[] = { 1, 8, 1024 };
+	for (k = 0; k < ROUNDS; k++)
+	{
+		// At the highest watermark one command buffer holds more weights than fit in memory.
+		ccv_nnc_mps_set_queue_watermark(watermarks[k % 3]);
+		if (k == ROUNDS / 2)
+		{
+			// The same file with other values: what was read ahead of it no longer counts.
+			file = fopen("tensor-on-demand.bin", "r+");
+			for (i = 0; i < COUNT; i++)
+			{
+				for (j = 0; j < ROWS * COLUMNS; j++)
+					values[j] = (float)((i * 131 + j * 7) % 8191 + 1);
+				fwrite(values, 1, i == COUNT - 1 ? size - 4096 : size, file);
+			}
+			fclose(file);
+		}
+		const int added = k >= ROUNDS / 2;
+		// The order changes in the last round, so that what was read ahead is wrong.
+		for (i = 0; i < COUNT; i++)
+		{
+			const int n = k == ROUNDS - 1 ? (i * 5) % COUNT : i;
+			ccv_nnc_cmd_exec(CMD_ADD_FORWARD(2, 1), ccv_nnc_no_hint, 0, TENSOR_LIST(weights[n], weights[n]), TENSOR_LIST(results[n]), stream);
+		}
+		ccv_nnc_stream_context_wait(stream);
+		int mismatches = 0;
+		for (i = 0; i < COUNT; i++)
+		{
+			ccv_nnc_tensor_t* const result = i == 0 ? cpu0 : cpu;
+			ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(results[i]), TENSOR_LIST(result), 0);
+			const int count = i == 0 ? 16 * COLUMNS : (i == COUNT - 1 ? ROWS * COLUMNS - 1024 : ROWS * COLUMNS);
+			for (j = 0; j < count; j++)
+				mismatches += result->data.f32[j] != 3 * (float)((i * 131 + j * 7) % 8191 + added);
+		}
+		REQUIRE_EQ(mismatches, 0, "every weight should have the values of its file in round %d", k);
+	}
+	ccv_nnc_mps_set_queue_watermark(watermark);
+	for (i = 0; i < COUNT; i++)
+	{
+		ccv_nnc_tensor_free(weights[i]);
+		ccv_nnc_tensor_free(results[i]);
+	}
+	ccv_nnc_tensor_free(cpu);
+	ccv_nnc_tensor_free(cpu0);
+	ccv_nnc_stream_context_free(stream);
+	ccfree(values);
+	remove("tensor-on-demand.bin");
+}
+#endif
+
 TEST_CASE("Metal tensors share an eager whole-file mapping")
 {
 	GUARD_ELSE_RETURN(ccv_nnc_cmd_ok(CCV_NNC_DATA_TRANSFER_FORWARD, CCV_NNC_BACKEND_MPS));
