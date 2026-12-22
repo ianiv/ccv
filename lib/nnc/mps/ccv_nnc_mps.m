@@ -1496,6 +1496,8 @@ static void _ccv_nnc_mps_commit_command_buffer(MPSCommandBuffer* const command_b
 	[mtl_command_buffer addCompletedHandler:^(id<MTLCommandBuffer> buffer) {
 		_ccv_nnc_mps_release_tracked_command_buffer(buffer, buffer_size);
 	}];
+	// The read pool reuses a weight's memory once nothing references its buffers.
+	assert(mtl_command_buffer.retainedReferences);
 	[command_buffer commit];
 	if (execution_state != &global_execution_state)
 	{
@@ -1795,6 +1797,7 @@ void ccv_nnc_stream_context_finish_command_buffer(ccv_nnc_stream_context_t* cons
 	}
 	id<MTLCommandBuffer> mtl_command_buffer = mps_command_buffer ? mps_command_buffer.commandBuffer : (id<MTLCommandBuffer>)command_batch->command_buffer;
 	id<MTLCommandBuffer> committed_command_buffer = [mtl_command_buffer retain];
+	assert(committed_command_buffer.retainedReferences);
 	if (mps_command_buffer)
 		[mps_command_buffer commit];
 	else
