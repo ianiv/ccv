@@ -93,6 +93,100 @@ TEST_CASE("int8 Sol attention matches CPU for pooling, signed scales, tails and 
 #endif
 }
 
+#ifdef HAVE_MPS
+// The largest relative L2 error of one row of one head, so that a single wrong row can't hide in the total.
+static double _int8_sol_worst_row_error(const int N, const int T, const int H, ccv_nnc_cmd_t cmd, const float v_shift, dsfmt_t* const rng)
+{
+	const int count = N * T * H * 128;
+	ccv_nnc_tensor_t* cpu[4];
+	ccv_nnc_tensor_t* half[4];
+	ccv_nnc_tensor_t* gpu[4];
+	int i, j, d;
+	for (i = 0; i < 4; i++)
+	{
+		cpu[i] = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32F, N, T, H, 128), 0);
+		half[i] = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(16F, N, T, H, 128), 0);
+		gpu[i] = ccv_nnc_tensor_new(0, GPU_TENSOR_NHWC(000, 16F, N, T, H, 128), 0);
+		if (i == 3)
+			break;
+		for (j = 0; j < count; j++)
+			cpu[i]->data.f32[j] = ((_Float16*)half[i]->data.f16)[j] = (dsfmt_genrand_open_close(rng) * 2 - 1) * (i == 0 ? 0.3 : 3) + (i == 2 ? v_shift : 0);
+		ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(half[i]), TENSOR_LIST(gpu[i]), 0);
+	}
+	cmd.backend = CCV_NNC_BACKEND_CPU_REF;
+	int success = ccv_nnc_cmd_exec(cmd, ccv_nnc_no_hint, 0, cpu, 3, &cpu[3], 1, 0) == CCV_NNC_EXEC_SUCCESS;
+	cmd.backend = CCV_NNC_BACKEND_MPS;
+	success = success && ccv_nnc_cmd_exec(cmd, ccv_nnc_no_hint, 0, gpu, 3, &gpu[3], 1, 0) == CCV_NNC_EXEC_SUCCESS;
+	ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(gpu[3]), TENSOR_LIST(half[3]), 0);
+	double worst = success ? 0 : INFINITY;
+	for (i = 0; success && i < N * T * H; i++)
+	{
+		double error = 0, norm = 0;
+		for (d = 0; d < 128; d++)
+		{
+			const double expected = cpu[3]->data.f32[i * 128 + d], actual = ((_Float16*)half[3]->data.f16)[i * 128 + d];
+			error += (actual - expected) * (actual - expected);
+			norm += expected * expected;
+		}
+		const double row = sqrt(error / fmax(norm, 1e-30));
+		worst = isfinite(row) ? fmax(worst, row) : INFINITY;
+	}
+	for (i = 0; i < 4; i++)
+	{
+		ccv_nnc_tensor_free(cpu[i]);
+		ccv_nnc_tensor_free(half[i]);
+		ccv_nnc_tensor_free(gpu[i]);
+	}
+	return worst;
+}
+#endif
+
+TEST_CASE("int8 Sol matches CPU in every row when the approximation range ends with the sequence")
+{
+	GUARD_ELSE_RETURN(ccv_nnc_cmd_ok(CCV_NNC_SOL_ATTENTION_FORWARD, CCV_NNC_BACKEND_MPS));
+#ifdef HAVE_MPS
+	extern uint8_t ccv_nnc_mfa_has_neural_accelerators(ccv_nnc_mfa_context_t* context);
+	GUARD_ELSE_RETURN(ccv_nnc_mfa_has_neural_accelerators(ccv_nnc_default_mfa_context()));
+	// A tau of 1000 summarizes every eligible block, the partial last one included.
+	const struct { int n, t, h, start, b, qb; float tau; } cases[] = {
+		{1, 1324, 3, 300, 64, 64, 1000},
+		{1, 1324, 3, 300, 64, 64, 1},
+		{2, 513, 2, 17, 64, 64, 1000},
+		{1, 575, 2, 0, 64, 64, 1000},
+		{1, 517, 2, 100, 64, 16, 1000},
+		{1, 389, 2, 33, 32, 32, 1000},
+		{1, 261, 2, 17, 16, 16, 1000},
+		{1, 16684, 1, 300, 64, 64, 1000},
+	};
+	dsfmt_t rng;
+	dsfmt_init_gen_rand(&rng, 29);
+	for (int c = 0; c < sizeof(cases) / sizeof(cases[0]); c++)
+	{
+		ccv_nnc_cmd_t cmd = CMD_SOL_ATTENTION_FORWARD(1, cases[c].tau, cases[c].b, cases[c].start, cases[c].t);
+		cmd.info.sol_attention.query_block_size = cases[c].qb;
+		const double error = _int8_sol_worst_row_error(cases[c].n, cases[c].t, cases[c].h, cmd, 2, &rng);
+		REQUIRE(error < 0.05, "every row should match the CPU reference (case %d, worst row %g)", c, error);
+	}
+#endif
+}
+
+TEST_CASE("int8 Sol without an approximation range matches CPU with more heads than 16 bits hold")
+{
+	GUARD_ELSE_RETURN(ccv_nnc_cmd_ok(CCV_NNC_SOL_ATTENTION_FORWARD, CCV_NNC_BACKEND_MPS));
+#ifdef HAVE_MPS
+	extern uint8_t ccv_nnc_mfa_has_neural_accelerators(ccv_nnc_mfa_context_t* context);
+	GUARD_ELSE_RETURN(ccv_nnc_mfa_has_neural_accelerators(ccv_nnc_default_mfa_context()));
+	dsfmt_t rng;
+	dsfmt_init_gen_rand(&rng, 31);
+	const int heads[] = { 65535, 65537 };
+	for (int c = 0; c < 2; c++)
+	{
+		const double error = _int8_sol_worst_row_error(1, 3, heads[c], CMD_SOL_ATTENTION_FORWARD(1, 0.5, 64, 0, 0), 2, &rng);
+		REQUIRE(error < 0.05, "every row should match the CPU reference (%d heads, worst row %g)", heads[c], error);
+	}
+#endif
+}
+
 TEST_CASE("int8 Sol all-exact matches native attention across cache shapes")
 {
 	GUARD_ELSE_RETURN(ccv_nnc_cmd_ok(CCV_NNC_SOL_ATTENTION_FORWARD, CCV_NNC_BACKEND_MPS));
@@ -101,7 +195,7 @@ TEST_CASE("int8 Sol all-exact matches native attention across cache shapes")
 	GUARD_ELSE_RETURN(ccv_nnc_mfa_has_neural_accelerators(ccv_nnc_default_mfa_context()));
 	dsfmt_t rng;
 	dsfmt_init_gen_rand(&rng, 17);
-	// Cross both the mean-reduction and synchronization cutoffs, including one-row tails.
+	// Cross the mean-reduction cutoff, including one-row tails.
 	const int lengths[] = { 513, 20501, 32769, 133 };
 	for (int shape = 0; shape < 4; shape++)
 	{
@@ -212,8 +306,11 @@ TEST_CASE("Sol contiguous offset views preserve output sentinels")
 	ccv_nnc_tensor_t* const actual = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(16F, 1, T, H, 128), 0);
 	ccv_nnc_tensor_t* const expected = ccv_nnc_tensor_new(0, actual->info, 0);
 	ccv_nnc_cmd_t sol = CMD_SOL_ATTENTION_FORWARD(1, 0.5, 64, 17, T - 9);
-	for (int trial = 0; trial < 3; trial++)
+	for (int trial = 0; trial < 5; trial++)
 	{
+		// The last trials have nothing to approximate.
+		if (trial == 3)
+			sol.info.sol_attention.approximation_end = sol.info.sol_attention.approximation_start;
 		REQUIRE_EQ(ccv_nnc_cmd_exec(sol, ccv_nnc_no_hint, 0, plain, 3, &plain[3], 1, 0), CCV_NNC_EXEC_SUCCESS, "contiguous reference should run");
 		REQUIRE_EQ(ccv_nnc_cmd_exec(sol, ccv_nnc_no_hint, 0, TENSOR_LIST((ccv_nnc_tensor_t*)views[0], (ccv_nnc_tensor_t*)views[1], (ccv_nnc_tensor_t*)views[2]), TENSOR_LIST((ccv_nnc_tensor_t*)views[3]), 0), CCV_NNC_EXEC_SUCCESS, "offset Sol should run");
 		ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST((ccv_nnc_tensor_t*)views[3], plain[3]), TENSOR_LIST(actual, expected), 0);

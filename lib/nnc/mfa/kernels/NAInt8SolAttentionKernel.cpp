@@ -41,11 +41,8 @@ MTL::Size NAInt8SolAttentionKernel::threadgroupsPerGrid(const NAInt8SolAttention
     case NAInt8SolAttentionStage::PrepareSummaries: grid.width = JP / 64 + 1; break;
     case NAInt8SolAttentionStage::Route: break;
     case NAInt8SolAttentionStage::Attention: {
-      // Match native attention scheduling without rearranging token/head data.
-      uint64_t paddedQueries = 1, paddedHeads = 1;
-      while (paddedQueries < QJ) paddedQueries *= 2;
-      while (paddedHeads < descriptor.H) paddedHeads *= 2;
-      return MTL::Size(paddedQueries * paddedHeads, 1, descriptor.N);
+      // One axis keeps every query group of a head adjacent in dispatch order.
+      return MTL::Size(uint64_t(QJ) * descriptor.H, 1, descriptor.N);
     }
   }
   return grid;
@@ -422,11 +419,10 @@ kernel void sol_attention(device half* O_buf [[buffer(3)]],
   device const uint* route_bits [[buffer(20)]],
   constant Params& p [[buffer(21)]],
   uint3 group [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]]) {
+  // The masks and the running maximum use -INFINITY, which fast math assumes away.
+  #pragma METAL fp math_mode(relaxed)
   const uint query_groups = (SOL_T + SOL_QB - 1) / SOL_QB;
-  const uint2 tile = morton_decode_rectangular_2d(group.x,
-      query_groups <= 1 ? 0 : 32 - clz(query_groups - 1),
-      SOL_H <= 1 ? 0 : 32 - clz(SOL_H - 1));
-  if (tile.x >= query_groups || tile.y >= SOL_H || group.z >= SOL_N) return;
+  const uint2 tile = uint2(group.x % query_groups, group.x / query_groups);
   const uint n = group.z, h = tile.y, nh = n * SOL_H + h;
   const uint J = (SOL_T + {{BLOCK_SIZE}} - 1) / {{BLOCK_SIZE}};
   const uint row = tile.x * SOL_QB + sg * 16;
@@ -560,7 +556,9 @@ void NAInt8SolAttentionKernel::loopAttention(CodeWriter& source, bool summary) c
     #pragma clang loop unroll(full)
     for (ushort i = 0; i < S.get_capacity(); ++i) if (S.is_valid_element(i)) {
       auto maximum = M.map_iterator(S.get_iterator(i));
-      S[i] = S[i] == -INFINITY ? 0 : fast::exp2(S[i] - *maximum);
+      // A tile can have no valid key yet. The finite bound makes its scores
+      // exp2(-INFINITY) = 0 without a per-element test, which is much slower.
+      S[i] = fast::exp2(S[i] - max(*maximum, -MAXFLOAT));
 )";
   if (summary) {
     source += R"(
@@ -593,8 +591,9 @@ void NAInt8SolAttentionKernel::loopAttention(CodeWriter& source, bool summary) c
   accumulateAttention(source, summary);
   if (!summary) {
     source += R"(
-    // Keep SIMD groups near the same K/V block on long traversals.
-    if (SOL_T >= 32768 && SOL_QB == 64 && {{BLOCK_SIZE}} == 64 &&
+    // Keep SIMD groups near the same K/V block, so they share cached reads.
+    // Only Q64 gives a whole threadgroup one route, and so equal barrier counts.
+    if (SOL_QB == 64 && {{BLOCK_SIZE}} == 64 &&
         (++visited_blocks % 2) == 0 && c + {{BLOCK_SIZE}} < SOL_T)
       threadgroup_barrier(mem_flags::mem_none);
       }
