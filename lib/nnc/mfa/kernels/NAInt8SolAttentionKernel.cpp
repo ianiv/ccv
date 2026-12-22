@@ -419,6 +419,8 @@ kernel void sol_attention(device half* O_buf [[buffer(3)]],
   device const uint* route_bits [[buffer(20)]],
   constant Params& p [[buffer(21)]],
   uint3 group [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]]) {
+  // The masks and the running maximum use -INFINITY, which fast math assumes away.
+  #pragma METAL fp math_mode(relaxed)
   const uint query_groups = (SOL_T + SOL_QB - 1) / SOL_QB;
   const uint2 tile = uint2(group.x % query_groups, group.x / query_groups);
   const uint n = group.z, h = tile.y, nh = n * SOL_H + h;
@@ -554,7 +556,9 @@ void NAInt8SolAttentionKernel::loopAttention(CodeWriter& source, bool summary) c
     #pragma clang loop unroll(full)
     for (ushort i = 0; i < S.get_capacity(); ++i) if (S.is_valid_element(i)) {
       auto maximum = M.map_iterator(S.get_iterator(i));
-      S[i] = S[i] == -INFINITY ? 0 : fast::exp2(S[i] - *maximum);
+      // A tile can have no valid key yet. The finite bound makes its scores
+      // exp2(-INFINITY) = 0 without a per-element test, which is much slower.
+      S[i] = fast::exp2(S[i] - max(*maximum, -MAXFLOAT));
 )";
   if (summary) {
     source += R"(

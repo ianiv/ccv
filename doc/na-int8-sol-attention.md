@@ -77,7 +77,11 @@ in barriers, and output writes are guarded by the actual row count.
 `createSource` composes stage generators through CodeWriter. `loopAttention`
 emits separate summary/exact traversals; `accumulateAttention` generates their
 precision-specific PV operations and four output slices. Like NAInt8Attention,
-attention visits all query tiles of one head before the next head. The kernel interface provides dispatch
+attention visits all query tiles of one head before the next head, and compiles
+under `math_mode(relaxed)`: masks and the running maximum use -INFINITY, which
+the Metal specification (1.6.3) lets fast math assume away. Softmax bounds the
+maximum at -MAXFLOAT instead of testing each score for -INFINITY, a test that
+nearly doubles all-exact time on M5 Max. The kernel interface provides dispatch
 geometry from the current descriptor, and pipeline creation checks both thread
 count and static threadgroup memory against device limits.
 
@@ -525,3 +529,24 @@ relative L2 remained 2.1667e-5 / 2.1541e-5. See
 six-round result, this supports approximate dense parity with several-percent
 run/order variation, rather than a guaranteed speedup. No additional kernel
 tuning was retained after this confirmation.
+
+
+## Head order, short-length barriers and bounded softmax maximum, 2026-12-21
+
+M5 Max (40-core GPU), macOS 27.3, synthetic uniform seed-42 inputs, N=1/H=56,
+B64/Q64, radius=1, median GPU ms of 3 to 7 rounds in shuffled order with idle
+gaps. "Before" is the Morton schedule with barriers from 32,768 tokens and a
+-INFINITY test per score. The outputs are byte-identical at every length.
+
+| Tokens | tau | Native | All-exact before | All-exact after | Sparse before | Sparse after |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1,324 | 1 | 1.36 | 2.30 | 1.50 | 1.76 | 1.26 |
+| 4,396 | 1 | 9.71 | 19.19 | 10.34 | 8.03 | 5.72 |
+| 16,684 | 1 | 110.8 | 390.3 | 113.1 | 61.7 | 37.8 |
+| 32,768 | 0.5 | 355.3 | 808.7 | 395.3 | 307.3 | 158.3 |
+| 65,536 | 0.5 | 1538.9 | 3474.7 | 1688.8 | 1188.1 | 597.8 |
+
+Each change alone at 16,900 tokens, all-exact / sparse (tau 0.5): before
+396 / 140 ms; barrier and head order 210 / 88 ms; with the bounded maximum as
+well 112 / 52 ms. With the bounded maximum, Morton order takes 126 / 59 ms and
+leaving out the barrier 136 / 58 ms.
