@@ -71,16 +71,15 @@ Summary QK uses INT8, while summary PV uses normalized FP16 inputs and FP32
 accumulation. Block multiplicity enters the numerator and denominator without
 shifting the INT8 running maximum. The implementation preserves cached Q tiles,
 ascending packed route traversal, explicit FMA rescaling, and every-two-block
-synchronization for B64/Q64 at T >= 32768. Padded query SIMD groups participate
+synchronization for B64/Q64 at every length. Padded query SIMD groups participate
 in barriers, and output writes are guarded by the actual row count.
 
 `createSource` composes stage generators through CodeWriter. `loopAttention`
 emits separate summary/exact traversals; `accumulateAttention` generates their
-precision-specific PV operations and four output slices. Attention uses native-style
-rectangular Morton ordering over query tiles and heads; this schedules work over
-the existing token/head data, without rearranging it. Morton helpers are shared
-with V-mean. The kernel interface provides dispatch geometry from the current descriptor, and pipeline creation
-checks both thread count and static threadgroup memory against device limits.
+precision-specific PV operations and four output slices. Like NAInt8Attention,
+attention visits all query tiles of one head before the next head. The kernel interface provides dispatch
+geometry from the current descriptor, and pipeline creation checks both thread
+count and static threadgroup memory against device limits.
 
 Quantized Q/K/V scratch preserves `[N, T_padded, H, 128]` order, where
 `T_padded` rounds the sequence length up to 64 for zero-filled tail tiles.

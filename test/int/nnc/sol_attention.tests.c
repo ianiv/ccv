@@ -101,7 +101,7 @@ TEST_CASE("int8 Sol all-exact matches native attention across cache shapes")
 	GUARD_ELSE_RETURN(ccv_nnc_mfa_has_neural_accelerators(ccv_nnc_default_mfa_context()));
 	dsfmt_t rng;
 	dsfmt_init_gen_rand(&rng, 17);
-	// Cross both the mean-reduction and synchronization cutoffs, including one-row tails.
+	// Cross the mean-reduction cutoff, including one-row tails.
 	const int lengths[] = { 513, 20501, 32769, 133 };
 	for (int shape = 0; shape < 4; shape++)
 	{
