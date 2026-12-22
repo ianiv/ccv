@@ -683,22 +683,25 @@ enum {
 	CCV_NNC_MPS_READ_FREE = 0,
 	CCV_NNC_MPS_READ_READING, // Ahead of its use.
 	CCV_NNC_MPS_READ_READY, // Read ahead, not used yet.
-	CCV_NNC_MPS_READ_IN_USE, // Being read for its use, or wrapped by a buffer.
+	CCV_NNC_MPS_READ_LOADING, // Being read for its use.
+	CCV_NNC_MPS_READ_IN_USE, // Wrapped by buffers.
 };
 
 typedef struct {
 	void* memory;
 	int state;
 	int succeeded;
+	int buffers; // How many wrap the memory.
 	uint64_t order;
-	MTLFileBackedBuffer* source; // What is read ahead.
-	struct stat file; // The file as it was when read ahead.
+	MTLFileBackedBuffer* source; // The weight in the memory, unless it is free.
+	struct stat file; // The file as it was when read.
 } ccv_nnc_mps_read_slot_t;
 
 static struct {
 	pthread_mutex_t mutex;
 	pthread_cond_t changed;
 	uint64_t uses;
+	uint64_t buffers; // Handed out so far.
 	ccv_nnc_mps_read_slot_t slots[CCV_NNC_MPS_READ_POOL_COUNT];
 	NSMutableDictionary<NSString*, MTLFileBackedBuffer*>* followers;
 	NSString* last_key;
@@ -723,10 +726,15 @@ static NSString* _ccv_nnc_mps_read_key(MTLFileBackedBuffer* const source)
 	return [NSString stringWithFormat:@"%lu:%@", (unsigned long)source.offset, source.path];
 }
 
-static int _ccv_nnc_mps_read(const int fd, MTLFileBackedBuffer* const source, void* const memory)
+static int _ccv_nnc_mps_read(const int fd, const off_t file_size, MTLFileBackedBuffer* const source, void* const memory)
 {
-	const size_t size = source.size;
 	const off_t offset = (off_t)source.offset;
+	// A weight's size is rounded up to whole pages, so the last one can go past the end of the file.
+	// As in a mapping, zeros follow there. A file that lacks more than that is not whole.
+	const size_t size = file_size > offset ? (size_t)ccv_min((off_t)source.size, file_size - offset) : 0;
+	if (source.size - size >= vm_page_size)
+		return 0;
+	memset((unsigned char*)memory + size, 0, source.size - size);
 	const size_t part_size = ((size + CCV_NNC_MPS_READ_POOL_PARTS - 1) / CCV_NNC_MPS_READ_POOL_PARTS + vm_page_size - 1) & -vm_page_size;
 	__block int succeeded = 1;
 	dispatch_apply(CCV_NNC_MPS_READ_POOL_PARTS, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
@@ -817,7 +825,9 @@ static ccv_nnc_mps_read_slot_t* _ccv_nnc_mps_read_slot_take(void)
 	return 0;
 }
 
-// The slot that has the weight already, waiting for its read to finish. The file must be the same.
+// The slot that has the weight already, read ahead or in use, waiting for its read to finish. The
+// file must be the same. Operations on palettized weights look a weight up more than once, and the
+// second time must not cost another read or another slot.
 static ccv_nnc_mps_read_slot_t* _ccv_nnc_mps_read_slot_ready(MTLFileBackedBuffer* const source, const struct stat* const file)
 {
 	int i;
@@ -827,14 +837,15 @@ static ccv_nnc_mps_read_slot_t* _ccv_nnc_mps_read_slot_ready(MTLFileBackedBuffer
 		if (!slot->source || slot->source.offset != source.offset || slot->source.size != source.size || ![slot->source.path isEqualToString:source.path])
 			continue;
 		const uint64_t order = slot->order;
-		while (slot->order == order && slot->state == CCV_NNC_MPS_READ_READING)
+		while (slot->order == order && (slot->state == CCV_NNC_MPS_READ_READING || slot->state == CCV_NNC_MPS_READ_LOADING))
 			pthread_cond_wait(&read_pool.changed, &read_pool.mutex);
-		if (slot->order != order || slot->state != CCV_NNC_MPS_READ_READY)
-			return 0;
-		const int same = slot->succeeded && slot->file.st_dev == file->st_dev && slot->file.st_ino == file->st_ino && slot->file.st_size == file->st_size &&
-			slot->file.st_mtimespec.tv_sec == file->st_mtimespec.tv_sec && slot->file.st_mtimespec.tv_nsec == file->st_mtimespec.tv_nsec;
-		_ccv_nnc_mps_read_slot_drop(slot);
-		return same ? slot : 0;
+		if (slot->order != order || (slot->state != CCV_NNC_MPS_READ_READY && slot->state != CCV_NNC_MPS_READ_IN_USE))
+			continue;
+		if (slot->succeeded && slot->file.st_dev == file->st_dev && slot->file.st_ino == file->st_ino && slot->file.st_size == file->st_size &&
+			slot->file.st_mtimespec.tv_sec == file->st_mtimespec.tv_sec && slot->file.st_mtimespec.tv_nsec == file->st_mtimespec.tv_nsec)
+			return slot;
+		if (slot->state == CCV_NNC_MPS_READ_READY)
+			_ccv_nnc_mps_read_slot_drop(slot);
 	}
 	return 0;
 }
@@ -844,7 +855,7 @@ static void _ccv_nnc_mps_read_pool_free_when_idle(void)
 	const uint64_t uses = ++read_pool.uses;
 	int i;
 	for (i = 0; i < CCV_NNC_MPS_READ_POOL_COUNT; i++)
-		if (read_pool.slots[i].state == CCV_NNC_MPS_READ_READING || read_pool.slots[i].state == CCV_NNC_MPS_READ_IN_USE)
+		if (read_pool.slots[i].state != CCV_NNC_MPS_READ_FREE && read_pool.slots[i].state != CCV_NNC_MPS_READ_READY)
 			return;
 	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, CCV_NNC_MPS_READ_POOL_IDLE_NSEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
 		pthread_mutex_lock(&read_pool.mutex);
@@ -899,7 +910,7 @@ static void _ccv_nnc_mps_read_ahead(MTLFileBackedBuffer* const source)
 		slot->order = ++read_pool.uses;
 		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
 			const int fd = open(next.path.UTF8String, O_RDONLY, 0);
-			const int succeeded = fd >= 0 && fstat(fd, &slot->file) == 0 && _ccv_nnc_mps_read(fd, next, slot->memory);
+			const int succeeded = fd >= 0 && fstat(fd, &slot->file) == 0 && _ccv_nnc_mps_read(fd, slot->file.st_size, next, slot->memory);
 			if (fd >= 0)
 				close(fd);
 			pthread_mutex_lock(&read_pool.mutex);
@@ -915,9 +926,12 @@ static void _ccv_nnc_mps_read_ahead(MTLFileBackedBuffer* const source)
 static void _ccv_nnc_mps_read_pool_release(ccv_nnc_mps_read_slot_t* const slot)
 {
 	pthread_mutex_lock(&read_pool.mutex);
-	slot->state = CCV_NNC_MPS_READ_FREE;
-	_ccv_nnc_mps_read_pool_free_when_idle();
-	pthread_cond_broadcast(&read_pool.changed);
+	if (--slot->buffers == 0)
+	{
+		_ccv_nnc_mps_read_slot_drop(slot);
+		_ccv_nnc_mps_read_pool_free_when_idle();
+		pthread_cond_broadcast(&read_pool.changed);
+	}
 	pthread_mutex_unlock(&read_pool.mutex);
 }
 
@@ -938,30 +952,76 @@ static id<MTLBuffer> _ccv_nnc_mps_read_file_backed_buffer(MTLFileBackedBuffer* c
 	}
 	pthread_mutex_lock(&read_pool.mutex);
 	ccv_nnc_mps_read_slot_t* slot = _ccv_nnc_mps_read_slot_ready(source, &file);
-	int succeeded = slot != 0;
-	if (!slot)
-		slot = _ccv_nnc_mps_read_slot_take();
+	if (!slot && (slot = _ccv_nnc_mps_read_slot_take()))
+	{
+		slot->state = CCV_NNC_MPS_READ_LOADING;
+		slot->source = [source retain];
+		slot->file = file;
+		slot->order = ++read_pool.uses;
+		_ccv_nnc_mps_read_ahead(source);
+		pthread_mutex_unlock(&read_pool.mutex);
+		const int succeeded = _ccv_nnc_mps_read(fd, file.st_size, source, slot->memory);
+		pthread_mutex_lock(&read_pool.mutex);
+		slot->succeeded = succeeded;
+		if (!succeeded)
+		{
+			_ccv_nnc_mps_read_slot_drop(slot);
+			_ccv_nnc_mps_read_pool_free_when_idle();
+		}
+		pthread_cond_broadcast(&read_pool.changed);
+		if (!succeeded)
+			slot = 0;
+	} else if (slot)
+		_ccv_nnc_mps_read_ahead(source);
 	if (slot)
 	{
+		slot->buffers = slot->state == CCV_NNC_MPS_READ_IN_USE ? slot->buffers + 1 : 1;
 		slot->state = CCV_NNC_MPS_READ_IN_USE;
 		++read_pool.uses;
-		_ccv_nnc_mps_read_ahead(source);
+		++read_pool.buffers;
 	}
 	pthread_mutex_unlock(&read_pool.mutex);
-	if (slot && !succeeded)
-		succeeded = _ccv_nnc_mps_read(fd, source, slot->memory);
 	close(fd);
 	if (!slot)
 		return nil;
-	id<MTLBuffer> const buffer = succeeded ? [ccv_nnc_default_device() newBufferWithBytesNoCopy:slot->memory length:size options:MTLResourceCPUCacheModeDefaultCache | MTLResourceStorageModeShared deallocator:^(void* pointer, NSUInteger length) {
-		_ccv_nnc_mps_read_pool_release(slot);
-	}] : nil;
-	if (!buffer)
+	// Metal may run the deallocator for a buffer that it fails to make.
+	__block int released = 0;
+	id<MTLBuffer> const buffer = [ccv_nnc_default_device() newBufferWithBytesNoCopy:slot->memory length:size options:MTLResourceCPUCacheModeDefaultCache | MTLResourceStorageModeShared deallocator:^(void* pointer, NSUInteger length) {
+		if (!__atomic_exchange_n(&released, 1, __ATOMIC_ACQ_REL))
+			_ccv_nnc_mps_read_pool_release(slot);
+	}];
+	if (!buffer && !__atomic_exchange_n(&released, 1, __ATOMIC_ACQ_REL))
 		_ccv_nnc_mps_read_pool_release(slot);
 	return [buffer autorelease];
 }
 
 #endif
+
+uint64_t ccv_nnc_mps_read_pool_buffer_count(void)
+{
+#if TARGET_OS_OSX
+	pthread_mutex_lock(&read_pool.mutex);
+	const uint64_t buffers = read_pool.buffers;
+	pthread_mutex_unlock(&read_pool.mutex);
+	return buffers;
+#else
+	return 0;
+#endif
+}
+
+size_t ccv_nnc_mps_read_pool_memory_size(void)
+{
+	size_t size = 0;
+#if TARGET_OS_OSX
+	pthread_mutex_lock(&read_pool.mutex);
+	int i;
+	for (i = 0; i < CCV_NNC_MPS_READ_POOL_COUNT; i++)
+		if (read_pool.slots[i].memory)
+			size += CCV_NNC_MPS_READ_POOL_SIZE;
+	pthread_mutex_unlock(&read_pool.mutex);
+#endif
+	return size;
+}
 
 id<MTLBuffer> mpgetbuffer(const ccv_nnc_tensor_t* const tensor)
 {
